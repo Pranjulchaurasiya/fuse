@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 
 # Append the lambda directory paths to the system environment path matrix
@@ -56,22 +57,31 @@ class TestFusePreFilterGate(unittest.TestCase):
         mock_ddb.Table.return_value = mock_incidents_tbl
         handler.ddb_client = mock_ddb
 
-    def mock_cloudwatch_response(self, values):
-        """Helper to generate standard structural CloudWatch metric data matrices."""
-        return {
-            "MetricDataResults": [
-                {
-                    "Id": "m1",
-                    "Timestamps": [f"2026-09-28T04:{i:02d}:00Z" for i in range(len(values))],
-                    "Values": [float(v) for v in values],
-                }
+    def mock_cloudwatch_response(self, values, skip_indexes=()):
+        """Builds a get_metric_data stand-in that answers like CloudWatch: one datapoint per
+        minute, newest first, ending at the EndTime the poller asked for. Minutes listed in
+        skip_indexes are left out, the way CloudWatch omits minutes with no requests."""
+        handler.WINDOW_MINUTES = len(values)
+
+        def respond(**kwargs):
+            end_time = kwargs["EndTime"]
+            points = [
+                (end_time - timedelta(minutes=i + 1), float(v))
+                for i, v in enumerate(values)
+                if i not in skip_indexes
             ]
-        }
+            return {
+                "MetricDataResults": [
+                    {"Id": "m1", "Timestamps": [p[0] for p in points], "Values": [p[1] for p in points]}
+                ]
+            }
+
+        return respond
 
     def test_low_volume_safety_floor_bypass(self):
         """Path 1: Volume below floor (12 req) -> Must return SKIPPED with zero Bedrock invocation."""
         mock_metrics = [12, 2, 4, 3, 1, 5, 2]
-        handler.cw_client.get_metric_data.return_value = self.mock_cloudwatch_response(mock_metrics)
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(mock_metrics)
 
         mock_event = {"api_id": "test-api-123", "stage": "prod"}
         response = handler.lambda_handler(mock_event, None)
@@ -88,7 +98,7 @@ class TestFusePreFilterGate(unittest.TestCase):
         """Path 2: Traffic is high with normal organic spread (Z < 2.5) -> Must return DETERMINISTIC_PASS."""
         # Mean of history is ~116, std_dev is ~5.5. Current of 120 gives Z ~ 0.72 < 2.5
         mock_metrics = [120, 110, 125, 115, 120, 118, 112, 122]
-        handler.cw_client.get_metric_data.return_value = self.mock_cloudwatch_response(mock_metrics)
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(mock_metrics)
 
         mock_event = {"api_id": "test-api-123", "stage": "prod"}
         response = handler.lambda_handler(mock_event, None)
@@ -105,7 +115,7 @@ class TestFusePreFilterGate(unittest.TestCase):
         """Path 3: Severe traffic spike (Z >= 2.5) with single caller -> RUNAWAY classification with IP block."""
         # Baseline ~60, current jumps to 850 (Z >> 2.5)
         mock_metrics = [850, 62, 58, 65, 60, 57, 61, 59, 63]
-        handler.cw_client.get_metric_data.return_value = self.mock_cloudwatch_response(mock_metrics)
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(mock_metrics)
 
         # Mock remediator response
         import io
@@ -156,7 +166,7 @@ class TestFusePreFilterGate(unittest.TestCase):
     def test_safe_harbor_exemption_bypasses_block_and_queues(self):
         """Path 4: Severe spike from Safe Harbor IP -> SAFE_HARBOR_EXEMPT, routed to ApprovalQueue."""
         mock_metrics = [850, 62, 58, 65, 60, 57, 61, 59, 63]
-        handler.cw_client.get_metric_data.return_value = self.mock_cloudwatch_response(mock_metrics)
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(mock_metrics)
         handler.SAFE_HARBOR_IPS = ["192.168.1.0/24"]
 
         mock_event = {"api_id": "test-api-123", "stage": "prod"}
@@ -177,7 +187,7 @@ class TestFusePreFilterGate(unittest.TestCase):
     def test_high_path_cardinality_nat_bypasses_block_and_queues(self):
         """Path 5: Severe spike from single IP with >= 3 distinct paths -> NAT_TRAFFIC_SUSPECTED, routed to ApprovalQueue."""
         mock_metrics = [850, 62, 58, 65, 60, 57, 61, 59, 63]
-        handler.cw_client.get_metric_data.return_value = self.mock_cloudwatch_response(mock_metrics)
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(mock_metrics)
         handler.SAFE_HARBOR_IPS = []  # Not in safe harbor
 
         # Simulate 4 corporate employees hitting distinct endpoints behind one corporate NAT IP
@@ -205,6 +215,116 @@ class TestFusePreFilterGate(unittest.TestCase):
         # DynamoDB put_item should be called for ApprovalQueue and Incidents
         self.assertTrue(handler.ddb_client.Table.return_value.put_item.called)
         print("[PASS] Path 5: High path-entropy NAT traffic bypassed WAF block and routed to ApprovalQueue.")
+
+
+    def test_metric_window_excludes_the_minute_still_filling(self):
+        """The query must end on a whole minute at least METRIC_LAG_MINUTES before now."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response([10, 10, 10])
+        before = datetime.now(timezone.utc)
+        handler.get_api_metric_data("api", "prod", 3)
+        end_time = handler.cw_client.get_metric_data.call_args.kwargs["EndTime"]
+        self.assertEqual((end_time.second, end_time.microsecond), (0, 0))
+        self.assertLessEqual(end_time, before.replace(second=0, microsecond=0) - timedelta(minutes=handler.METRIC_LAG_MINUTES))
+
+    def test_minutes_without_requests_count_as_zero(self):
+        """CloudWatch omits idle minutes; they must lower the baseline, not vanish from it."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(
+            [80, 0, 40, 0, 40], skip_indexes=(1, 3)
+        )
+        _, values = handler.get_api_metric_data("api", "prod", 5)
+        self.assertEqual(values, [80.0, 0.0, 40.0, 0.0, 40.0])
+        _, baseline, _, _, _, _ = handler.compute_baseline_and_delta(values)
+        self.assertEqual(baseline, 20.0)
+
+    def test_idle_newest_minute_is_not_replaced_by_an_older_spike(self):
+        """If the newest minute had no requests, an older spike must not be read as current."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(
+            [0, 900, 60, 60, 60], skip_indexes=(0,)
+        )
+        response = handler.lambda_handler({}, None)
+        self.assertEqual(response["body"]["status"], "SKIPPED")
+        handler.lambda_client.invoke.assert_not_called()
+
+    def test_flash_surge_with_many_callers_blocks_nobody(self):
+        """A 5,000 req/min surge from 500 distinct callers on one endpoint is organic: no block, no queue."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(
+            [5000, 62, 58, 65, 60, 57, 61, 59, 63]
+        )
+        handler.SAFE_HARBOR_IPS = []
+        handler.logs_client.filter_log_events.return_value = {
+            "events": [
+                {"message": "DEMO_API_REQUEST " + json.dumps({"caller": f"203.0.{i // 250}.{i % 250 + 1}", "path": "/checkout"})}
+                for i in range(500)
+            ]
+        }
+        body = handler.lambda_handler({}, None)["body"]
+        self.assertEqual(body["classification"], "NORMAL")
+        self.assertEqual(body["action_taken"], "NONE")
+        self.assertEqual(body["poller_payload"]["source_ips"], [])
+        handler.lambda_client.invoke.assert_not_called()
+        self.assertFalse(handler.ddb_client.Table.return_value.put_item.called)
+
+    def test_few_callers_without_a_dominant_one_go_to_review(self):
+        """Five callers at 20% each: suspicious, but nobody is auto-blocked."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(
+            [850, 62, 58, 65, 60, 57, 61, 59, 63]
+        )
+        handler.SAFE_HARBOR_IPS = []
+        handler.logs_client.filter_log_events.return_value = {
+            "events": [
+                {"message": "DEMO_API_REQUEST " + json.dumps({"caller": f"203.0.113.{i % 5 + 1}", "path": "/items"})}
+                for i in range(100)
+            ]
+        }
+        body = handler.lambda_handler({}, None)["body"]
+        self.assertEqual(body["classification"], "LOW_DIVERSITY_SUSPECTED")
+        self.assertEqual(body["action_taken"], "PENDING_APPROVAL")
+        handler.lambda_client.invoke.assert_not_called()
+
+    def test_log_sample_follows_next_token(self):
+        """A short first page with a nextToken must not be taken as the whole sample."""
+        handler.logs_client.filter_log_events.side_effect = [
+            {"events": [], "nextToken": "t1"},
+            {"events": [{"message": "DEMO_API_REQUEST " + json.dumps({"caller": "203.0.113.9"})}]},
+        ]
+        _, _, unique_ips, _, _ = handler.get_unique_callers_and_payloads("lg", start_ms=0, end_ms=60000)
+        self.assertEqual(unique_ips, ["203.0.113.9"])
+        self.assertEqual(handler.logs_client.filter_log_events.call_args.kwargs["nextToken"], "t1")
+
+    def test_dispatched_tenant_run_does_not_dispatch_again(self):
+        """With multi-tenant on, a per-tenant invocation must not re-invoke the poller."""
+        handler.MULTI_TENANT_ENABLED = True
+        self.addCleanup(setattr, handler, "MULTI_TENANT_ENABLED", False)
+        handler.get_active_tenants = MagicMock(return_value=[{"tenant_id": "t-1", "role_arn": "arn:aws:iam::1:role/x"}])
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response([1, 1, 1])
+        response = handler.lambda_handler({"_single_tenant_mode": True, "tenant_id": "t-1"}, None)
+        self.assertNotEqual(response["body"]["status"], "MULTI_TENANT_DISPATCHED")
+        handler.get_active_tenants.assert_not_called()
+        handler.lambda_client.invoke.assert_not_called()
+
+
+    def test_operator_approved_block_expires_after_cooldown(self):
+        """Auto-recovery must release APPROVED_AND_BLOCKED incidents, timed from blocked_at."""
+        now = 1_800_000_000
+        incidents_tbl = handler.ddb_client.Table.return_value
+        incidents_tbl.scan.return_value = {
+            "Items": [
+                # Detected long ago, approved 20 min ago: cooldown (15 min) has passed.
+                {"incident_id": "inc-old", "action_taken": "APPROVED_AND_BLOCKED", "timestamp": now - 7200,
+                 "blocked_at": now - 1200, "blocked_ips": ["203.0.113.7/32"]},
+                # Detected long ago, approved 2 min ago: must stay blocked.
+                {"incident_id": "inc-fresh", "action_taken": "APPROVED_AND_BLOCKED", "timestamp": now - 7200,
+                 "blocked_at": now - 120, "blocked_ips": ["203.0.113.8/32"]},
+            ]
+        }
+        handler._check_auto_recovery(now)
+
+        self.assertEqual(handler.lambda_client.invoke.call_count, 1)
+        sent = json.loads(handler.lambda_client.invoke.call_args.kwargs["Payload"])
+        self.assertEqual((sent["action"], sent["incident_id"]), ("UNBLOCK", "inc-old"))
+        # The scan itself must ask for approved blocks, not only automatic ones.
+        scan_filter = incidents_tbl.scan.call_args.kwargs["FilterExpression"]
+        self.assertIn("APPROVED_AND_BLOCKED", scan_filter.get_expression()["values"][1])
 
 
 if __name__ == "__main__":

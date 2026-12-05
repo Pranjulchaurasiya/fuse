@@ -8,8 +8,8 @@ It receives an action (BLOCK or UNBLOCK) and a list of IPs, and manages a
 WAF IP Set, updating it with the specified IPs. It records actions taken
 in the DynamoDB Incidents table to maintain an audit trail.
 
-It supports legacy cross-account API Gateway throttling via the `tenant_id`
-parameter for backward compatibility.
+Cross-account remediation (a payload carrying `tenant_id`) is not implemented:
+such requests are rejected rather than reported as done.
 """
 
 import json
@@ -179,18 +179,6 @@ def update_incident_action(incident_id, action_taken, blocked_ips=None, resource
     except ClientError as e:
         logger.error(f"Failed to update incident {incident_id}: {str(e)}")
 
-def process_tenant_action(tenant_id, action, resource, stage):
-    """
-    Legacy backward-compatibility layer for cross-account API Gateway throttling.
-    """
-    logger.warning(f"DEPRECATION WARNING: Using legacy cross-account throttling for tenant {tenant_id}")
-    # In a real implementation this would assume a cross-account role and update API GW stage.
-    # We stub it out here to maintain the structure but focus on the new WAF logic.
-    return {
-        "status": "LEGACY_ACTION_COMPLETED",
-        "details": f"Legacy {action} processed for tenant {tenant_id}"
-    }
-
 def handle_waf_action(action, source_ips):
     """
     Manage the WAF IP Set to block or unblock IPs.
@@ -303,17 +291,18 @@ def lambda_handler(event, context):
         if not action:
             raise ValueError("Missing 'action' in payload")
 
-        # Process multi-tenant backward compatibility
+        # Blocking in a tenant account is not implemented. Refuse instead of reporting a
+        # block that never happened, and leave the incident record untouched.
         if tenant_id:
-            legacy_result = process_tenant_action(tenant_id, action, resource, stage)
-            update_incident_action(incident_id, "LEGACY_ACTION_PROCESSED")
+            logger.error(f"Cross-account {action} requested for tenant {tenant_id} but is not implemented")
             return {
-                "statusCode": 200,
+                "statusCode": 501,
                 "body": {
                     "incident_id": incident_id,
                     "action": action,
-                    "status": legacy_result['status'],
-                    "tenant_id": tenant_id
+                    "status": "TENANT_REMEDIATION_NOT_IMPLEMENTED",
+                    "tenant_id": tenant_id,
+                    "message": "No WAF change was made"
                 }
             }
 
