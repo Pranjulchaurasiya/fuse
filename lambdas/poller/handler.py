@@ -13,6 +13,7 @@ import os
 import re
 import time
 import ipaddress
+from decimal import Decimal
 from collections import Counter, defaultdict
 from datetime import datetime, timezone, timedelta
 import boto3
@@ -723,6 +724,15 @@ def lambda_handler(event, context):
                     "action_taken": "PENDING_APPROVAL",
                     "source_ips": target_block_ips,
                     "decision_reason": decision_reason,
+                    # Same shape the reasoner writes, so the dashboard shows real numbers
+                    # for incidents that never reach Bedrock. DynamoDB rejects floats.
+                    "metric_snapshot": {
+                        "count": int(current_count),
+                        "baseline": Decimal(str(baseline)),
+                        "delta": Decimal(str(delta)),
+                        "unique_callers": int(unique_caller_count),
+                        "total_requests": int(total_requests),
+                    },
                     "is_safe_harbor": is_safe_harbor,
                     "is_likely_nat": is_likely_nat,
                     "distinct_paths_count": max_distinct_paths,

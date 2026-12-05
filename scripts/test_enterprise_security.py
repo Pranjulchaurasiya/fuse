@@ -236,5 +236,20 @@ class TestEnterpriseSecurity(unittest.TestCase):
         self.assertEqual(item["action_taken"], "PENDING_APPROVAL")
 
 
+    def test_get_incidents_returns_decision_reason(self):
+        """The reason a queued incident was held must reach the dashboard."""
+        self.incidents_table.update_item(
+            Key={"incident_id": "inc-tenant-alpha-001"},
+            UpdateExpression="SET decision_reason = :r",
+            ExpressionAttributeValues={":r": "Low caller diversity without a dominant caller"},
+        )
+        event = {
+            "httpMethod": "GET",
+            "requestContext": {"authorizer": {"claims": {"custom:tenant_id": "tenant-alpha"}}},
+        }
+        body = json.loads(get_incidents_handler.lambda_handler(event, None)["body"])
+        self.assertEqual(body["incidents"][0]["decision_reason"], "Low caller diversity without a dominant caller")
+
+
 if __name__ == "__main__":
     unittest.main()

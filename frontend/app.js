@@ -175,7 +175,7 @@ function updateLedger(incidents) {
         <span class="ledger-time">${time}</span>
         <div class="ledger-desc">
           <span class="ledger-target">${escapeHtml(inc.resource || "demo-api")} [${stage}]</span>
-          <span class="ledger-badge ${badgeClass}">${inc.classification}</span>
+          <span class="ledger-badge ${badgeClass}">${escapeHtml(inc.classification)}</span>
         </div>
       </div>
     `;
@@ -224,13 +224,20 @@ function renderIncidentCard(inc) {
   const baseline = snapshot.baseline ?? "0";
   const confidence = (inc.confidence !== undefined && inc.confidence !== null) ? `${Math.round(Number(inc.confidence) * 100)}%` : "N/A";
 
+  const ips = Array.isArray(inc.blocked_ips) ? inc.blocked_ips : [];
+  // Bedrock only explains RUNAWAY incidents; queued ones carry the poller's own reason.
+  const explanation = inc.bedrock_explanation || inc.decision_reason || "";
+
   let actionHtml = "";
   if (isPending) {
+    const approveLabel = ips.length > 0
+      ? `Approve WAF block of ${ips.length} IP${ips.length === 1 ? "" : "s"}`
+      : "Approve WAF IP Block";
     actionHtml = `
       <div style="display: flex; align-items: center; gap: 8px;">
         <span class="action-status-chip text-amber">PENDING APPROVAL</span>
         <button class="btn-approve-trip" onclick="approveIncident('${inc.incident_id}', this)" style="padding: 4px 10px; font-size: 11px;">
-          Approve WAF IP Block
+          ${approveLabel}
         </button>
       </div>
     `;
@@ -246,8 +253,9 @@ function renderIncidentCard(inc) {
     actionHtml = `<span class="action-status-chip text-green">NORMAL BASELINE</span>`;
   }
 
-  const blockedList = Array.isArray(inc.blocked_ips) && inc.blocked_ips.length > 0 
-    ? `<span style="font-family: var(--font-mono); font-size: 11px; color: var(--state-danger);">IP: ${escapeHtml(inc.blocked_ips.join(', '))}</span>` 
+  // While an incident is pending nothing is blocked yet, so the IPs must not look blocked.
+  const blockedList = ips.length > 0
+    ? `<span style="font-family: var(--font-mono); font-size: 11px; color: var(${isPending ? "--state-warning" : "--state-danger"});">${isPending ? "Under review, not blocked" : "IP"}: ${escapeHtml(ips.join(', '))}</span>`
     : '';
 
   return `
@@ -292,11 +300,11 @@ function renderIncidentCard(inc) {
           </div>
         </div>
 
-        ${inc.bedrock_explanation ? `
-        <!-- Genuine Bedrock Rationale from DynamoDB -->
+        ${explanation ? `
+        <!-- Bedrock rationale, or the poller's decision reason, from DynamoDB -->
         <div class="reasoning-box" style="padding: 8px 10px; margin-top: 2px;">
           <p class="reasoning-text" style="font-size: 12px; line-height: 1.45; margin: 0;">
-            ${escapeHtml(inc.bedrock_explanation)}
+            ${escapeHtml(explanation)}
           </p>
         </div>
         ` : ''}
@@ -323,7 +331,7 @@ async function approveIncident(incidentId, btnElement) {
   if (!btnElement) return;
   const origText = btnElement.textContent;
   btnElement.disabled = true;
-  btnElement.textContent = "Executing Throttle (RateLimit -> 0)...";
+  btnElement.textContent = "Applying WAF block...";
 
   try {
     const res = await fetch(`${CONTROL_API_BASE}/incidents/${incidentId}/approve`, {
@@ -343,7 +351,7 @@ async function approveIncident(incidentId, btnElement) {
     // Optimistically update local item
     const target = allIncidents.find(i => i.incident_id === incidentId);
     if (target) {
-      target.action_taken = "APPROVED_AND_THROTTLED";
+      target.action_taken = "APPROVED_AND_BLOCKED";
     }
     updateMetrics(allIncidents);
     renderFeed();

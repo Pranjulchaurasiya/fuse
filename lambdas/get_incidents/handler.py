@@ -99,6 +99,7 @@ def lambda_handler(event, context):
                 "classification": it.get("classification", "UNKNOWN"),
                 "confidence": float(it["confidence"]) if it.get("confidence") is not None else None,
                 "bedrock_explanation": it.get("bedrock_explanation", ""),
+                "decision_reason": it.get("decision_reason", ""),
                 "action_taken": it.get("action_taken", "NONE"),
                 "blocked_ips": serialize_item(it.get("blocked_ips") or it.get("source_ips", [])),
                 "recovered_at": int(it.get("recovered_at")) if it.get("recovered_at") else None,
