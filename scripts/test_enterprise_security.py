@@ -251,5 +251,36 @@ class TestEnterpriseSecurity(unittest.TestCase):
         self.assertEqual(body["incidents"][0]["decision_reason"], "Low caller diversity without a dominant caller")
 
 
+    def test_approve_refuses_incidents_that_are_not_pending(self):
+        """Deciding an incident that is no longer pending must not touch the WAF or the record."""
+        for state, decision in [("AUTO_RECOVERED", "APPROVED"), ("APPROVED_AND_BLOCKED", "APPROVED"),
+                                ("IP_BLOCKED", "REJECTED"), ("REJECTED", "APPROVED")]:
+            with self.subTest(state=state, decision=decision):
+                self.mock_lambda.invoke.reset_mock()
+                self.incidents_table.update_item(
+                    Key={"incident_id": "inc-tenant-alpha-001"},
+                    UpdateExpression="SET action_taken = :s",
+                    ExpressionAttributeValues={":s": state},
+                )
+                resp = approve_action_handler.lambda_handler(
+                    self._approve_event("inc-tenant-alpha-001", {"decision": decision}), None
+                )
+                self.assertEqual(resp["statusCode"], 409)
+                self.assertIn(state, json.loads(resp["body"])["message"])
+                self.mock_lambda.invoke.assert_not_called()
+                item = self.incidents_table.get_item(Key={"incident_id": "inc-tenant-alpha-001"})["Item"]
+                self.assertEqual(item["action_taken"], state)
+
+    def test_queue_only_request_uses_queue_status(self):
+        """With no incident record, the approval queue status decides whether it is pending."""
+        self.approval_table.put_item(Item={"approval_id": "inc-queue-only", "status": "APPROVED",
+                                           "source_ips": ["203.0.113.50"]})
+        resp = approve_action_handler.lambda_handler(
+            self._approve_event("inc-queue-only", {"decision": "APPROVED"}), None
+        )
+        self.assertEqual(resp["statusCode"], 409)
+        self.mock_lambda.invoke.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

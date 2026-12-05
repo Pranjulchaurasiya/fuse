@@ -150,6 +150,20 @@ def lambda_handler(event, context):
                     "body": json.dumps({"error": "Forbidden", "message": "Incident belongs to another tenant"}),
                 }
 
+    # Only a pending request can be decided. Approving an old incident would re-block its IPs
+    # and restart the cooldown; rejecting a blocked one would drop it from auto-recovery and
+    # leave its IPs blocked for good.
+    current_state = inc_item.get("action_taken") if inc_item else q_item.get("status")
+    if current_state != "PENDING_APPROVAL":
+        return {
+            "statusCode": 409,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({
+                "error": "Conflict",
+                "message": f"Incident is not pending approval (current state: {current_state})",
+            }),
+        }
+
     audit_entry = {
         "action": f"APPROVAL_{decision}",
         "actor_identity": actor_email,
