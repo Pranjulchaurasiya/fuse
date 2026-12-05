@@ -327,5 +327,33 @@ class TestFusePreFilterGate(unittest.TestCase):
         self.assertIn("APPROVED_AND_BLOCKED", scan_filter.get_expression()["values"][1])
 
 
+    def test_queued_incident_stores_metric_snapshot_without_floats(self):
+        """A queued incident carries the numbers the dashboard shows, in DynamoDB-safe types."""
+        handler.cw_client.get_metric_data.side_effect = self.mock_cloudwatch_response(
+            [850, 62, 58, 65, 60, 57, 61, 59, 63]
+        )
+        handler.SAFE_HARBOR_IPS = ["192.168.1.0/24"]
+        self.addCleanup(setattr, handler, "SAFE_HARBOR_IPS", [])
+        handler.lambda_handler({}, None)
+
+        items = [c.kwargs["Item"] for c in handler.ddb_client.Table.return_value.put_item.call_args_list]
+        incident = next(i for i in items if "incident_id" in i)
+        snapshot = incident["metric_snapshot"]
+        self.assertEqual(snapshot["count"], 850)
+        self.assertEqual(float(snapshot["baseline"]), 60.62)
+        self.assertTrue(incident["decision_reason"])
+
+        def has_float(value):
+            if isinstance(value, float):
+                return True
+            if isinstance(value, dict):
+                return any(has_float(v) for v in value.values())
+            if isinstance(value, (list, tuple, set)):
+                return any(has_float(v) for v in value)
+            return False
+
+        self.assertFalse(has_float(incident), "DynamoDB rejects Python floats")
+
+
 if __name__ == "__main__":
     unittest.main()
