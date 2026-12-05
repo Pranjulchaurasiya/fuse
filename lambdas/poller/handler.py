@@ -349,9 +349,9 @@ def _check_auto_recovery(now_epoch: int):
     """Checks for active IP blocks older than RECOVERY_WINDOW_MINUTES and triggers unblock."""
     try:
         incidents_tbl = ddb_client.Table(INCIDENTS_TABLE)
-        # Scan for active blocks (action_taken = IP_BLOCKED)
+        # Scan for active blocks, automatic or operator-approved
         items = []
-        scan_kwargs = {"FilterExpression": Attr("action_taken").eq("IP_BLOCKED")}
+        scan_kwargs = {"FilterExpression": Attr("action_taken").is_in(["IP_BLOCKED", "APPROVED_AND_BLOCKED"])}
         done = False
         while not done:
             response = incidents_tbl.scan(**scan_kwargs)
@@ -364,7 +364,8 @@ def _check_auto_recovery(now_epoch: int):
         recovery_cutoff = now_epoch - (RECOVERY_WINDOW_MINUTES * 60)
         
         for item in items:
-            block_time = int(item.get("timestamp", 0))
+            # An approved block starts at approval time, which can be long after detection.
+            block_time = int(item.get("blocked_at") or item.get("timestamp", 0))
             if block_time > 0 and block_time < recovery_cutoff:
                 incident_id = item.get("incident_id", "")
                 blocked_ips = item.get("blocked_ips", [])

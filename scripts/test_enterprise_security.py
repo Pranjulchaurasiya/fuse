@@ -187,5 +187,54 @@ class TestEnterpriseSecurity(unittest.TestCase):
         self.assertEqual(entry["decision"], "APPROVED")
 
 
+    def _approve_event(self, incident_id, body):
+        return {
+            "httpMethod": "POST",
+            "pathParameters": {"incident_id": incident_id},
+            "requestContext": {
+                "authorizer": {"claims": {"email": "op@tenant-alpha.com", "sub": "sub-1", "custom:tenant_id": "tenant-alpha"}},
+                "identity": {"sourceIp": "103.21.244.2"},
+            },
+            "body": json.dumps(body),
+        }
+
+    def test_approve_ignores_source_ips_from_request_body(self):
+        """Only the IPs stored on the incident are blocked, never ones the caller supplies."""
+        event = self._approve_event("inc-tenant-alpha-001", {"decision": "APPROVED", "source_ips": ["8.8.8.8"]})
+        resp = approve_action_handler.lambda_handler(event, None)
+        self.assertEqual(resp["statusCode"], 200)
+        sent = json.loads(self.mock_lambda.invoke.call_args.kwargs["Payload"])
+        self.assertEqual(sent["source_ips"], ["198.51.100.1"])
+
+    def test_approve_unknown_incident_is_rejected(self):
+        """An incident id that exists nowhere cannot be used to block anything."""
+        event = self._approve_event("inc-does-not-exist", {"decision": "APPROVED", "source_ips": ["8.8.8.8"]})
+        resp = approve_action_handler.lambda_handler(event, None)
+        self.assertEqual(resp["statusCode"], 404)
+        self.mock_lambda.invoke.assert_not_called()
+        self.assertIsNone(self.approval_table.get_item(Key={"approval_id": "inc-does-not-exist"}).get("Item"))
+
+    def test_approve_records_block_time_for_auto_recovery(self):
+        """An approved block stores blocked_at so the cooldown can expire it."""
+        resp = approve_action_handler.lambda_handler(
+            self._approve_event("inc-tenant-alpha-001", {"decision": "APPROVED"}), None
+        )
+        self.assertEqual(resp["statusCode"], 200)
+        item = self.incidents_table.get_item(Key={"incident_id": "inc-tenant-alpha-001"})["Item"]
+        self.assertGreater(int(item["blocked_at"]), 1700000100)
+
+    def test_approve_does_not_record_a_block_the_remediator_failed_to_apply(self):
+        """A remediator failure leaves the incident pending and returns an error."""
+        self.mock_lambda.invoke.return_value = {
+            "Payload": MagicMock(read=lambda: json.dumps({"statusCode": 500, "body": {"error": "waf down"}}).encode("utf-8"))
+        }
+        resp = approve_action_handler.lambda_handler(
+            self._approve_event("inc-tenant-alpha-001", {"decision": "APPROVED"}), None
+        )
+        self.assertEqual(resp["statusCode"], 502)
+        item = self.incidents_table.get_item(Key={"incident_id": "inc-tenant-alpha-001"})["Item"]
+        self.assertEqual(item["action_taken"], "PENDING_APPROVAL")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -166,5 +166,18 @@ class TestFuseRemediator(unittest.TestCase):
         self.assertEqual(response["statusCode"], 500)
 
 
+    def test_tenant_request_is_refused_not_faked(self):
+        """Cross-account blocking is not implemented: no WAF call, no success, incident untouched."""
+        resp = remediator_handler.lambda_handler(
+            {"action": "BLOCK", "incident_id": "inc-block-001", "source_ips": ["203.0.113.42"], "tenant_id": "tenant-alpha"},
+            None,
+        )
+        self.assertEqual(resp["statusCode"], 501)
+        self.mock_waf.get_ip_set.assert_not_called()
+        self.mock_waf.update_ip_set.assert_not_called()
+        item = self.incidents_table.get_item(Key={"incident_id": "inc-block-001"})["Item"]
+        self.assertEqual(item["action_taken"], "PENDING")
+
+
 if __name__ == "__main__":
     unittest.main()

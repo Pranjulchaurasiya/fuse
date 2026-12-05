@@ -106,7 +106,10 @@ def lambda_handler(event, context):
     # 3. Lookup item in ApprovalQueue or Incidents to get resource, stage, and source_ips
     resource = "guardrail-demo-api"
     stage = "prod"
-    source_ips = body.get("source_ips", [])
+    # The IPs to block come only from the stored incident. Taking them from the request
+    # body would let any signed-in caller block arbitrary addresses.
+    source_ips = []
+    q_item = None
     try:
         q_item = approval_table.get_item(Key={"approval_id": incident_id}).get("Item")
         if q_item:
@@ -127,6 +130,13 @@ def lambda_handler(event, context):
                 source_ips = inc_item.get("blocked_ips")
     except Exception as e:
         logger.warning(f"Could not fetch Incidents item for {incident_id}: {e}")
+
+    if not q_item and not inc_item:
+        return {
+            "statusCode": 404,
+            "headers": CORS_HEADERS,
+            "body": json.dumps({"error": "Not found", "message": f"No incident or approval request {incident_id}"}),
+        }
 
     # Enforce multi-tenant isolation (T-2.3):
     if inc_item:
@@ -152,6 +162,13 @@ def lambda_handler(event, context):
     throttled = False
 
     if decision == "APPROVED":
+        if not source_ips:
+            return {
+                "statusCode": 409,
+                "headers": CORS_HEADERS,
+                "body": json.dumps({"error": "Conflict", "message": "Incident has no recorded source IPs to block"}),
+            }
+
         # 4. Trigger Remediator Lambda to block offending IPs via WAF
         logger.info(f"Decision APPROVED: Invoking Remediator for {resource} [{stage}], IPs: {source_ips}...")
         try:
@@ -169,9 +186,18 @@ def lambda_handler(event, context):
             )
             rem_body = json.loads(rem_resp["Payload"].read().decode("utf-8"))
             logger.info(f"Remediator result: {rem_body}")
-            throttled = True
+            # The remediator reports its own failures as a 500 body, not as an exception.
+            throttled = not rem_resp.get("FunctionError") and rem_body.get("statusCode", 200) == 200
         except Exception as rem_err:
             logger.error(f"Failed to invoke Remediator: {rem_err}", exc_info=True)
+
+        if not throttled:
+            # Leave the request pending so it can be retried; do not record a block that did not happen.
+            return {
+                "statusCode": 502,
+                "headers": CORS_HEADERS,
+                "body": json.dumps({"error": "Remediation failed", "message": "The WAF block was not applied; the incident is unchanged."}),
+            }
 
         # Update ApprovalQueue
         approval_table.update_item(
@@ -190,9 +216,10 @@ def lambda_handler(event, context):
         try:
             incidents_table.update_item(
                 Key={"incident_id": incident_id},
-                UpdateExpression="SET action_taken = :act, audit_trail = list_append(if_not_exists(audit_trail, :empty_list), :audit_entry)",
+                UpdateExpression="SET action_taken = :act, blocked_at = :at, audit_trail = list_append(if_not_exists(audit_trail, :empty_list), :audit_entry)",
                 ExpressionAttributeValues={
                     ":act": "APPROVED_AND_BLOCKED",
+                    ":at": now_epoch,
                     ":empty_list": [],
                     ":audit_entry": [audit_entry],
                 },

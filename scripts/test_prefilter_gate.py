@@ -303,5 +303,29 @@ class TestFusePreFilterGate(unittest.TestCase):
         handler.lambda_client.invoke.assert_not_called()
 
 
+    def test_operator_approved_block_expires_after_cooldown(self):
+        """Auto-recovery must release APPROVED_AND_BLOCKED incidents, timed from blocked_at."""
+        now = 1_800_000_000
+        incidents_tbl = handler.ddb_client.Table.return_value
+        incidents_tbl.scan.return_value = {
+            "Items": [
+                # Detected long ago, approved 20 min ago: cooldown (15 min) has passed.
+                {"incident_id": "inc-old", "action_taken": "APPROVED_AND_BLOCKED", "timestamp": now - 7200,
+                 "blocked_at": now - 1200, "blocked_ips": ["203.0.113.7/32"]},
+                # Detected long ago, approved 2 min ago: must stay blocked.
+                {"incident_id": "inc-fresh", "action_taken": "APPROVED_AND_BLOCKED", "timestamp": now - 7200,
+                 "blocked_at": now - 120, "blocked_ips": ["203.0.113.8/32"]},
+            ]
+        }
+        handler._check_auto_recovery(now)
+
+        self.assertEqual(handler.lambda_client.invoke.call_count, 1)
+        sent = json.loads(handler.lambda_client.invoke.call_args.kwargs["Payload"])
+        self.assertEqual((sent["action"], sent["incident_id"]), ("UNBLOCK", "inc-old"))
+        # The scan itself must ask for approved blocks, not only automatic ones.
+        scan_filter = incidents_tbl.scan.call_args.kwargs["FilterExpression"]
+        self.assertIn("APPROVED_AND_BLOCKED", scan_filter.get_expression()["values"][1])
+
+
 if __name__ == "__main__":
     unittest.main()
